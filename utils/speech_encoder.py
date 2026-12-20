@@ -15,7 +15,7 @@ More information about VOCA is available at http://voca.is.tue.mpg.de.
 For comments or questions, please email us at voca@tue.mpg.de
 '''
 
-import tensorflow as tf
+from utils.tf_compat import tf
 from utils.ops import fc_layer, conv2d, BatchNorm
 
 class SpeechEncoder:

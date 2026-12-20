@@ -1,0 +1,31 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Training runs, checkpoints, logs, and rendered outputs
+training/
+training.log
+animation_output/
+
+# Locally trained model checkpoints and archives (keep model/readme.txt)
+model/*
+!model/readme.txt
+
+# External / licensed data and models (keep readme.txt placeholders)
+ds_graph/*
+!ds_graph/readme.txt
+flame/*
+!flame/readme.txt
+training_data/*
+!training_data/readme.txt
+
+# User audio recordings (keep original sample audio)
+audio/*
+!audio/readme.txt
+!audio/test_sentence.wav
+
+# Local machine handoff notes and one-off WSL setup scripts
+GEMINI_HANDOFF.md
+WSL_Install_to_H_Drive.md
+install_wsl_to_h_drive.ps1

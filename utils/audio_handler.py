@@ -19,7 +19,7 @@ import re
 import copy
 import resampy
 import numpy as np
-import tensorflow as tf
+from utils.tf_compat import tf
 from python_speech_features import mfcc
 
 
@@ -97,8 +97,11 @@ class AudioHandler:
             graph_def = tf.GraphDef()
             graph_def.ParseFromString(f.read())
 
-        graph = tf.get_default_graph()
-        tf.import_graph_def(graph_def, name="deepspeech")
+        # Keep the frozen DeepSpeech weights out of the VOCA training graph.
+        graph = tf.Graph()
+        with graph.as_default():
+            tf.import_graph_def(graph_def, name="deepspeech")
+        del graph_def
         input_tensor = graph.get_tensor_by_name('deepspeech/input_node:0')
         seq_length = graph.get_tensor_by_name('deepspeech/input_lengths:0')
         layer_6 = graph.get_tensor_by_name('deepspeech/logits:0')

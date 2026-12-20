@@ -16,7 +16,7 @@ For comments or questions, please email us at voca@tue.mpg.de
 '''
 
 import numpy as np
-import tensorflow as tf
+from utils.tf_compat import tf
 from utils.ops import fc_layer
 
 class ExpressionLayer:

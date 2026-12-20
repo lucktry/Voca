@@ -1,0 +1,9 @@
+# Python 3.10, Linux x86_64 (including WSL2). No video or FLAME tools.
+tensorflow[and-cuda]==2.15.1
+setuptools==75.8.0
+numpy==1.23.5
+scipy==1.10.1
+protobuf==3.20.3
+numba==0.58.1
+resampy==0.4.2
+python-speech-features==0.6

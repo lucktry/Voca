@@ -18,7 +18,7 @@ For comments or questions, please email us at voca@tue.mpg.de
 import os
 import logging
 import numpy as np
-import tensorflow as tf
+from utils.tf_compat import tf
 
 class BaseModel(object):
     def __init__(self, session, batcher, config, scope='default'):
@@ -71,7 +71,9 @@ class BaseModel(object):
             ckpt_name = tf.train.latest_checkpoint(self.save_path)
             if ckpt_name is not None:
                 self.saver_forrestore.restore(self.session, ckpt_name)
-                logging.warning("Loading model %s - this will screw up the epoch number during training" % ckpt_name)
+                state = tf.train.get_checkpoint_state(self.save_path)
+                self.saver_forsave.recover_last_checkpoints(state.all_model_checkpoint_paths)
+                logging.warning("Restored model %s", ckpt_name)
             else:
                 logging.warning("Training model from scratch")
         else:

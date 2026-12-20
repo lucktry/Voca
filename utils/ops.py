@@ -15,7 +15,14 @@ More information about VOCA is available at http://voca.is.tue.mpg.de.
 For comments or questions, please email us at voca@tue.mpg.de
 '''
 
-import tensorflow as tf
+from utils.tf_compat import tf
+
+
+def _l2_regularizer(scale):
+    # tf.nn.l2_loss includes the 1/2 factor used by contrib.layers.
+    if not scale:
+        return None
+    return lambda weights: scale * tf.nn.l2_loss(weights)
 
 def fc_layer(inputs,
              num_units_in,
@@ -41,7 +48,7 @@ def fc_layer(inputs,
                                   shape=weights_shape,
                                   initializer=weights_initializer,
                                   trainable=trainable,
-                                  regularizer=tf.contrib.layers.l2_regularizer(scale=regularisation_constant))
+                                  regularizer=_l2_regularizer(regularisation_constant))
 
         bias_shape = [num_units_out, ]
         bias_initializer = tf.constant_initializer(bias)
@@ -78,7 +85,7 @@ def custom_fc_layer(inputs,
                                   shape=weights_shape,
                                   initializer=weights_initializer,
                                   trainable=trainable_weights,
-                                  regularizer=tf.contrib.layers.l2_regularizer(scale=regularisation_constant))
+                                  regularizer=_l2_regularizer(regularisation_constant))
 
         bias_shape = [num_units_out, ]
         bias_initializer = tf.constant_initializer(bias)
@@ -134,7 +141,7 @@ def conv2d(inputs, n_filters,
         w = tf.get_variable('weights',
                             [k_h, k_w, inputs.get_shape()[-1], n_filters],
                             initializer=tf.truncated_normal_initializer(stddev=stddev),
-                            regularizer=tf.contrib.layers.l2_regularizer(scale=regularisation_constant))
+                            regularizer=_l2_regularizer(regularisation_constant))
         conv = tf.nn.conv2d(inputs,
                             w,
                             strides=[1, stride_h, stride_w, 1],
@@ -157,12 +164,29 @@ class BatchNorm(object):
             self.name = name
 
     def __call__(self, x, reuse=False, is_training=True):
-        return tf.contrib.layers.batch_norm(x,
-                                            decay=self.momentum,
-                                            updates_collections=None,
-                                            epsilon=self.epsilon,
-                                            center=True,
-                                            scale=True,
-                                            is_training=is_training,
-                                            reuse=reuse,
-                                            scope=self.name)
+        # Keep the checkpoint names and fused NHWC behavior of contrib.batch_norm.
+        with tf.variable_scope(self.name, reuse=reuse):
+            shape = [x.get_shape().as_list()[-1]]
+            beta = tf.get_variable('beta', shape, initializer=tf.zeros_initializer())
+            gamma = tf.get_variable('gamma', shape, initializer=tf.ones_initializer())
+            mean = tf.get_variable('moving_mean', shape, trainable=False,
+                                   initializer=tf.zeros_initializer())
+            variance = tf.get_variable('moving_variance', shape, trainable=False,
+                                       initializer=tf.ones_initializer())
+
+            def train():
+                y, batch_mean, batch_variance = tf.nn.fused_batch_norm(
+                    x, gamma, beta, epsilon=self.epsilon, is_training=True)
+                # Like updates_collections=None, update only on training forwards.
+                rate = 1.0 - self.momentum
+                updates = [tf.assign_sub(mean, (mean - batch_mean) * rate),
+                           tf.assign_sub(variance, (variance - batch_variance) * rate)]
+                with tf.control_dependencies(updates):
+                    return tf.identity(y)
+
+            def predict():
+                return tf.nn.fused_batch_norm(
+                    x, gamma, beta, mean=mean, variance=variance,
+                    epsilon=self.epsilon, is_training=False)[0]
+
+            return tf.cond(tf.convert_to_tensor(is_training, dtype=tf.bool), train, predict)

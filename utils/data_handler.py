@@ -18,6 +18,7 @@ For comments or questions, please email us at voca@tue.mpg.de
 import os
 import pickle
 import random
+import tempfile
 import numpy as np
 from utils.audio_handler import AudioHandler
 
@@ -53,12 +54,12 @@ def compute_window_array_idx(data2array, window_size):
 
 class DataHandler:
     def __init__(self, config):
-        subject_for_training = config['subject_for_training'].split(" ")
-        sequence_for_training = config['sequence_for_training'].split(" ")
-        subject_for_validation = config['subject_for_validation'].split(" ")
-        sequence_for_validation = config['sequence_for_validation'].split(" ")
-        subject_for_testing = config['subject_for_testing'].split(" ")
-        sequence_for_testing = config['sequence_for_testing'].split(" ")
+        subject_for_training = config['subject_for_training'].split()
+        sequence_for_training = config['sequence_for_training'].split()
+        subject_for_validation = config['subject_for_validation'].split()
+        sequence_for_validation = config['sequence_for_validation'].split()
+        subject_for_testing = config['subject_for_testing'].split()
+        sequence_for_testing = config['sequence_for_testing'].split()
         self.num_consecutive_frames = config['num_consecutive_frames']
 
         self.audio_handler = AudioHandler(config)
@@ -72,6 +73,37 @@ class DataHandler:
 
     def get_data_splits(self):
         return self.training_indices, self.validation_indices, self.testing_indices
+
+    def cache_vertices(self):
+        """Read vertices once at the model's float32 input precision."""
+        source = self.face_vert_mmap
+        if not isinstance(source, np.memmap):
+            return
+        if not source.flags.c_contiguous or source.ndim != 3 or source.shape[2] != 3:
+            raise ValueError('Expected C-contiguous vertices with shape (frames, vertices, 3)')
+
+        cache = np.empty(source.shape, dtype=np.float32)
+        print('Caching vertices in RAM ({:.2f} GiB)'.format(cache.nbytes / 2**30), flush=True)
+        # Stream from the .npy payload so the original float64 mapping does not
+        # become resident alongside the full float32 cache.
+        interval = 2 * 2**30
+        next_report = interval
+        with open(source.filename, 'rb') as stream:
+            stream.seek(source.offset)
+            for start in range(0, len(source), 512):
+                target = cache[start:start + 512]
+                block = np.fromfile(stream, dtype=source.dtype, count=target.size)
+                if block.size != target.size:
+                    raise ValueError('Unexpected end of vertex array')
+                target[:] = block.reshape(target.shape)
+                read = stream.tell() - source.offset
+                if read >= next_report or read == source.nbytes:
+                    print('Read {:.2f}/{:.2f} GiB of vertices'.format(
+                        read / 2**30, source.nbytes / 2**30), flush=True)
+                    next_report += interval
+        self.face_vert_mmap = cache
+        self._batch_templates = {sub: np.asarray(mesh, dtype=np.float32)
+                                 for sub, mesh in self.templates_data.items()}
 
     def slice_data(self, indices):
         return self._slice_data(indices)
@@ -105,10 +137,7 @@ class DataHandler:
             indices = []
             for subj in subjects:
                 if (subj not in self.raw_audio) or (subj not in self.data2array_verts):
-                    if subj != '':
-                        import pdb; pdb.set_trace()
-                        print('subject missing %s' % subj)
-                    continue
+                    raise ValueError('Missing audio or vertex index for subject %s' % subj)
 
                 for seq in sequences:
                     if (seq not in self.raw_audio[subj]) or (seq not in self.data2array_verts[subj]):
@@ -152,7 +181,7 @@ class DataHandler:
         subject_idx = []
         for idx in indices:
             sub, sen, frame = self.array2data_verts[idx]
-            face_templates.append(self.templates_data[sub])
+            face_templates.append(self._batch_templates[sub])
             if self.processed_audio is not None:
                 processed_audio.append(self.processed_audio[sub][sen]['audio'][frame])
             subject_idx.append(self.convert_training_subj2idx(sub))
@@ -177,21 +206,34 @@ class DataHandler:
         self.face_vert_mmap = np.load(face_verts_mmaps_path, mmap_mode='r')
 
         print("Loading templates")
-        self.templates_data = pickle.load(open(face_templates_path, 'rb'), encoding='latin1')
+        with open(face_templates_path, 'rb') as stream:
+            self.templates_data = pickle.load(stream, encoding='latin1')
+        self._batch_templates = self.templates_data
 
         print("Loading raw audio")
-        self.raw_audio = pickle.load(open(raw_audio_path, 'rb'), encoding='latin1')
+        # Buffer the many short reads in the original text-format pickle on WSL mounts.
+        with open(raw_audio_path, 'rb', buffering=4 * 1024 * 1024) as stream:
+            self.raw_audio = pickle.load(stream, encoding='latin1')
 
         print("Process audio")
         if os.path.exists(processed_audio_path):
-            self.processed_audio = pickle.load(open(processed_audio_path, 'rb'), encoding='latin1')
+            print("Using cached audio features", processed_audio_path)
+            with open(processed_audio_path, 'rb') as stream:
+                self.processed_audio = pickle.load(stream, encoding='latin1')
         else:
-            self.processed_audio =  self._process_audio(self.raw_audio)
+            self.processed_audio = self._process_audio(self.raw_audio)
             if processed_audio_path != '':
-                pickle.dump(self.processed_audio, open(processed_audio_path, 'wb'))
+                # Only expose a complete cache if preprocessing is interrupted.
+                directory = os.path.dirname(processed_audio_path) or '.'
+                with tempfile.TemporaryDirectory(dir=directory) as tmp:
+                    tmp_file = os.path.join(tmp, 'audio.pkl')
+                    with open(tmp_file, 'wb') as stream:
+                        pickle.dump(self.processed_audio, stream, protocol=pickle.HIGHEST_PROTOCOL)
+                    os.replace(tmp_file, processed_audio_path)
 
         print("Loading index maps")
-        self.data2array_verts = pickle.load(open(data2array_verts_path, 'rb'))
+        with open(data2array_verts_path, 'rb') as stream:
+            self.data2array_verts = pickle.load(stream)
         self.array2data_verts = invert_data2array(self.data2array_verts)
         self.array2window_ids = compute_window_array_idx(self.data2array_verts, self.num_consecutive_frames)
 

@@ -15,15 +15,24 @@ More information about VOCA is available at http://voca.is.tue.mpg.de.
 For comments or questions, please email us at voca@tue.mpg.de
 '''
 
+import argparse
 import os
 import configparser
+
+
+def deepspeech_path():
+    # The v0.1.0 graph also circulates under a versioned filename.
+    default = './ds_graph/output_graph.pb'
+    versioned = './ds_graph/deepspeech-0_1_0-b90017e8.pb'
+    return versioned if not os.path.isfile(default) and os.path.isfile(versioned) else default
+
 
 def set_default_paramters(config):
     config.add_section('Input Output')
     config.set('Input Output', 'checkpoint_dir', './training')
     config.set('Input Output', 'expression_basis_fname', './training_data/init_expression_basis.npy')
     config.set('Input Output', 'template_fname', './template/FLAME_sample.ply')
-    config.set('Input Output', 'deepspeech_graph_fname', './ds_graph/output_graph.pb')
+    config.set('Input Output', 'deepspeech_graph_fname', deepspeech_path())
 
     config.set('Input Output', 'verts_mmaps_path', './training_data/data_verts.npy')
     config.set('Input Output', 'raw_audio_path', './training_data/raw_audio_fixed.pkl')
@@ -82,9 +91,13 @@ def set_default_paramters(config):
     config.set('Visualization Parameters', 'num_render_sequences', '3')
 
 
-def create_default_config(fname):
+def create_default_config(fname, headless=False, epochs=None):
     config = configparser.ConfigParser()
     set_default_paramters(config)
+    if headless:
+        config.set('Visualization Parameters', 'num_render_sequences', '0')
+    if epochs is not None:
+        config.set('Learning Parameters', 'epoch_num', str(epochs))
 
     with open(fname, 'w') as configfile:
         config.write(configfile)
@@ -145,8 +158,18 @@ def read_config(fname):
     return config_parms
 
 if __name__ == '__main__':
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--headless', action='store_true',
+                        help='Disable preview videos and their rendering dependencies')
+    parser.add_argument('--epochs', type=int, help='Number of training epochs (paper: 50)')
+    parser.add_argument('--output', help='Write a separate configuration without changing training_config.cfg')
+    args = parser.parse_args()
+    if args.epochs is not None and args.epochs < 1:
+        parser.error('--epochs must be positive')
     pkg_path, _ = os.path.split(os.path.realpath(__file__))
-    config_fname = os.path.join(pkg_path, 'training_config.cfg')
+    config_fname = args.output or os.path.join(pkg_path, 'training_config.cfg')
+    if args.output and os.path.exists(config_fname):
+        parser.error('Choose an unused output path')
 
     print('Writing default config file - %s' % config_fname)
-    create_default_config(config_fname)
+    create_default_config(config_fname, headless=args.headless, epochs=args.epochs)

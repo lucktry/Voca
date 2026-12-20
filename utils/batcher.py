@@ -47,25 +47,25 @@ class Batcher:
     def convert_training_subj2idx(self, subj):
         return self.data_handler.convert_training_subj2idx(subj)
 
+    def _validate_training_batch_size(self, batch_size):
+        if batch_size <= 0:
+            raise ValueError("Training batch size must be positive")
+        if batch_size > len(self.training_indices):
+            raise ValueError("Only %d training samples available for batch size %d" %
+                             (len(self.training_indices), batch_size))
+
     def get_training_batch(self, batch_size):
-        """
-        Get batch for training
-        :param batch_size:
-        :return:
-        """
+        """Return a full batch, dropping any incomplete tail before reshuffling."""
+        self._validate_training_batch_size(batch_size)
+        if self.current_state + batch_size > len(self.training_indices):
+            self.current_state = 0
         if self.current_state == 0:
             random.shuffle(self.training_indices)
 
-        if (self.current_state + batch_size) > (len(self.training_indices) + 1):
-            self.current_state = 0
-            return self.get_training_batch(batch_size)
-        else:
-            self.current_state += batch_size
-            batch_indices = self.training_indices[self.current_state:(self.current_state + batch_size)]
-            if len(batch_indices) != batch_size:
-                self.current_state = 0
-                return self.get_training_batch(batch_size)
-            return self.data_handler.slice_data(batch_indices)
+        end = self.current_state + batch_size
+        batch_indices = self.training_indices[self.current_state:end]
+        self.current_state = end
+        return self.data_handler.slice_data(batch_indices)
 
     def get_validation_batch(self, batch_size):
         """
@@ -85,7 +85,8 @@ class Batcher:
             return self.data_handler.slice_data(list(np.random.choice(self.test_indices, size=batch_size)))
 
     def get_num_batches(self, batch_size):
-        return int(len(self.training_indices) / batch_size)
+        self._validate_training_batch_size(batch_size)
+        return len(self.training_indices) // batch_size
 
     def get_training_sequences_in_order(self, num_of_sequences):
         return self.data_handler.get_training_sequences(num_of_sequences)

@@ -16,22 +16,17 @@ For comments or questions, please email us at voca@tue.mpg.de
 '''
 
 from utils.base_model import BaseModel
-import cv2
 import os
 import sys
 import logging
 import tempfile
 import threading
+import time
 from subprocess import call
 
 import numpy as np
-import tensorflow as tf
-from scipy.io import wavfile
-from sklearn.manifold import TSNE
-
-from psbody.mesh import Mesh
-from utils.rendering import render_mesh_helper
-from utils.losses import *
+from utils.tf_compat import tf
+from utils.losses import reconstruction_loss
 from utils.speech_encoder import SpeechEncoder
 from utils.expression_layer import ExpressionLayer
 
@@ -40,7 +35,9 @@ logging.basicConfig(stream=sys.stdout, format='%(asctime)s %(message)s', datefmt
 class VOCAModel(BaseModel):
     def __init__(self, session, batcher, config, scope='VOCA'):
         BaseModel.__init__(self, session=session, batcher=batcher, config=config, scope=scope)
-        self.template_mesh = Mesh(filename=config['template_fname'])
+        if self.num_render_sequences != 0:
+            from psbody.mesh import Mesh
+            self.template_mesh = Mesh(filename=config['template_fname'])
 
         self.init_paceholders = getattr(self, '_init_placeholders')
         self.build_encoder = getattr(self, '_build_encoder')
@@ -169,6 +166,8 @@ class VOCAModel(BaseModel):
 
         self.optim = tf.train.AdamOptimizer(self.global_learning_rate, self.config['adam_beta1_value']).\
             minimize(self.loss, var_list=self.t_vars, global_step=self.global_step)
+        with tf.control_dependencies([self.optim]):
+            self.step_after_train = self.global_step.read_value()
 
         self._init_summaries()
         tf.global_variables_initializer().run()
@@ -181,28 +180,52 @@ class VOCAModel(BaseModel):
 
     def train(self):
         num_train_batches = self.batcher.get_num_batches(self.config['batch_size'])
-        for epoch in range(1, self.config['epoch_num']+1):
-            for iter in range(num_train_batches):
+        step = int(self.session.run(self.global_step))
+        completed, first_batch = divmod(step, num_train_batches)
+        total = self.config['epoch_num']
+        logging.warning('Training target: %d epochs x %d batches | restored step %d',
+                        total, num_train_batches, step)
+        for epoch in range(completed + 1, total + 1):
+            started = time.monotonic()
+            train_losses, validation_losses = [], []
+            for iter in range(first_batch, num_train_batches):
                 loss, g_step, summary, g_lr = self._training_step()
+                if not np.isfinite(loss):
+                    raise FloatingPointError('Non-finite training loss at step %d' % g_step)
+                train_losses.append(loss)
                 if iter % 50 == 0:
-                    logging.warning("Epoch: %d | Iter: %d | Global Step: %d | Loss: %.6f | Learning Rate: %.6f" % (epoch, iter, g_step, loss, g_lr))
+                    logging.warning("Epoch: %d | Iter: %d | Global Step: %d | Loss: %.8g | Learning Rate: %.6f" % (epoch, iter, g_step, loss, g_lr))
                     self.train_writer.add_summary(summary, g_step)
-                if iter % 100 == 0:
+                if iter % 100 == 0 or iter == first_batch:
                     val_loss, val_summary = self._validation_step()
-                    logging.warning("Validation loss: %.6f" % val_loss)
+                    if not np.isfinite(val_loss):
+                        raise FloatingPointError('Non-finite validation loss at step %d' % g_step)
+                    validation_losses.append(val_loss)
+                    logging.warning("Validation loss: %.8g" % val_loss)
                     self.validation_writer.add_summary(val_summary, g_step)
 
-            if epoch % 10 == 0:
-                self._save(g_step)
+            first_batch = 0
+            self._save(g_step)
+            self.train_writer.flush()
+            self.validation_writer.flush()
+            logging.warning('Saved epoch %d/%d | step %d | train %.8g | validation %.8g | %.1fs',
+                            epoch, total, g_step, np.mean(train_losses),
+                            np.mean(validation_losses), time.monotonic() - started)
+            if os.path.isfile(os.path.join(self.config['checkpoint_dir'], 'STOP_AFTER_EPOCH')):
+                logging.warning('Stopped after checkpoint as requested')
+                return
 
-            if epoch % 25 == 0:
+            if self.num_render_sequences != 0 and epoch % 25 == 0:
                 self._render_sequences(out_folder=os.path.join(self.config['checkpoint_dir'], 'videos', 'training_epoch_%d_iter_%d' % (epoch, iter))
                                        , data_specifier='training')
                 self._render_sequences(out_folder=os.path.join(self.config['checkpoint_dir'], 'videos', 'validation_epoch_%d_iter_%d' % (epoch, iter))
                                        , data_specifier='validation')
 
-    def _training_step(self):
+    def _training_step(self, run_metadata=None):
         processed_audio, vertices, templates, subject_idx = self.batcher.get_training_batch(self.config['batch_size'])
+        if run_metadata is not None:
+            print('Audio windows', processed_audio.shape, '| target meshes', vertices.shape,
+                  '| speaking styles', self.batcher.get_num_training_subjects())
 
         feed_dict = {self.speech_features: np.expand_dims(processed_audio, -1),
                      self.condition_subject_id: np.array(subject_idx),
@@ -210,7 +233,10 @@ class VOCAModel(BaseModel):
                      self.input_template: np.expand_dims(templates, -1),
                      self.target_vertices: np.expand_dims(vertices, -1)}
 
-        loss, g_step, summary, g_lr, _ = self.session.run([self.loss, self.global_step, self.train_summary, self.global_learning_rate, self.optim], feed_dict)
+        options = tf.RunOptions(trace_level=tf.RunOptions.FULL_TRACE) if run_metadata is not None else None
+        loss, g_step, summary, g_lr = self.session.run(
+            [self.loss, self.step_after_train, self.train_summary, self.global_learning_rate],
+            feed_dict, options=options, run_metadata=run_metadata)
         return loss, g_step, summary, g_lr
 
     def _validation_step(self):
@@ -219,7 +245,7 @@ class VOCAModel(BaseModel):
         #Compute validation error conditioned on all training subjects and return mean over all
         num_training_subjects = self.batcher.get_num_training_subjects()
         conditions = np.reshape(np.repeat(np.arange(num_training_subjects)[:,np.newaxis],
-                                          repeats=self.config['num_consecutive_frames']*self.config['batch_size'], axis=-1), [-1,])
+                                          repeats=len(processed_audio), axis=-1), [-1,])
 
         feed_dict = {self.speech_features: np.expand_dims(np.tile(processed_audio, (num_training_subjects, 1, 1)), -1),
                     self.condition_subject_id: conditions,
@@ -266,6 +292,11 @@ class VOCAModel(BaseModel):
                 self._render_sequences_helper(video_fname, raw_audio[i_seq], processed_audio[i_seq], templates[i_seq], vertices[i_seq], condition_idx)
 
     def _render_sequences_helper(self, video_fname, seq_raw_audio, seq_processed_audio, seq_template, seq_verts, condition_idx):
+        import cv2
+        from scipy.io import wavfile
+        from psbody.mesh import Mesh
+        from utils.rendering import render_mesh_helper
+
         def add_image_text(img, text):
             font = cv2.FONT_HERSHEY_SIMPLEX
             textsize = cv2.getTextSize(text, font, 1, 2)[0]
